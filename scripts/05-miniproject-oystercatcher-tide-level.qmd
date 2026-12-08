@@ -1,0 +1,482 @@
+# read data from Google sheets database
+First read the setup file for functions as reading your google sheet database. 
+```{r}
+# include the setup file
+source(here::here("scripts","01-setup.R"))
+```
+
+# authenticate & read the Google sheets database
+
+```{r}
+gsheets_auth()
+
+data<-read_gsdb("https://docs.google.com/spreadsheets/d/1pRZCGYGR4nJBNFDYYusEYncA1U-rMK64QtYu8bkMEfg/edit?gid=0#gid=0")
+
+seadata <- read.csv("/Users/lauracroux/GitHub/2026-APCE-PopEcol-Laura-Croux/SchierTidesDB - FactSeaLevel.csv")
+
+str(data)
+data$fact_reproduction
+str(seadata)
+
+# also load packages 
+library(dplyr)
+library(lubridate)
+library(glmmTMB)
+library(ggplot2)
+```
+
+# select low tide data of seadata 
+
+```{r}
+# first cut off seadata after line 57878 using dplyr function everything after that is data per 10 minutes instead of the lowest and highest tide per day. Lowest and higherst tides per day is what we want to use for the analysis
+seadata <- seadata |>
+  slice(1:57876)
+
+#Low tides: reading lower than both neighbours
+tide_low <- seadata |>
+  mutate(DateTime1 = ymd_hms(DateTime1)) |>
+  arrange(DateTime1) |>
+  mutate(is_low = Sealevel_cm < lag(Sealevel_cm) & Sealevel_cm < lead(Sealevel_cm)) |>
+  filter(is_low) |>
+  mutate(date = as_date(DateTime1))
+
+# gives around 700 low tides per year (tide_low |> count(year = year(date)) )
+```
+
+# predictor: the mean low tide 30 dates before laying 
+
+```{r}
+# Nests: calendar date (laydate 1 = 1 April) and window of 30 days before laying date 
+nest_dates <- data$fact_reproduction |>
+  distinct(year, nest_id, laydate) |>
+  mutate(nest_uid = paste(year, nest_id, sep = "_"),
+         lay_date = as.Date(paste0(year, "-03-31")) + laydate)
+
+# Nest-specific window (30 days before the nest's own laying date)
+low_nest <- nest_dates |>
+  mutate(win_start = lay_date - 30,
+         win_end   = lay_date - 1) |>
+  left_join(tide_low, join_by(between(y$date, x$win_start, x$win_end))) |>
+  group_by(nest_uid) |>
+  summarise(LowNest   = mean(Sealevel_cm, na.rm = TRUE),
+            n_low     = sum(!is.na(Sealevel_cm)),
+            .groups = "drop") |>
+  filter(n_low >= 50)                      # drop incomplete windows (expect about 58)
+
+# As a predictor we will use a fixed window per year (30 days before the year's median laying date)
+# every bird in a year gets the same value, so the predictor does not depend on
+# the bird's own laying date
+low_year <- nest_dates |>
+  group_by(year) |>
+  summarise(ref_date = as.Date(paste0(first(year), "-03-31")) + floor(median(laydate)),
+            .groups = "drop") |>
+  mutate(win_start = ref_date - 30,
+         win_end   = ref_date - 1) |>
+  left_join(tide_low, join_by(between(y$date, x$win_start, x$win_end))) |>
+  group_by(year) |>
+  summarise(LowYear = mean(Sealevel_cm, na.rm = TRUE), .groups = "drop")
+
+summary(low_nest$n_low)
+summary(low_year$LowYear)
+summary(low_nest$LowNest)
+```
+
+# 4. Analysis dataset: one row per nest
+```{r}
+# combine reproduction data with both predictors; keep complete cases for all variables
+# so that all models (and both traits) use exactly the same rows
+d_all <- data$fact_reproduction |>
+  mutate(nest_uid = paste(year, nest_id, sep = "_")) |>
+  left_join(select(low_nest, nest_uid, LowNest), by = "nest_uid") |>
+  left_join(low_year, by = "year") |>
+  filter(!is.na(individual_id), !is.na(laydate), !is.na(number_fledged),
+         !is.na(LowNest), !is.na(LowYear))
+
+# Keep one partner per nest: female 
+data$dim_individuals
+
+# Add sex of each individual (1 = female, 2 = male)
+d_f <- d_all |>
+  left_join(data$dim_individuals, by = "individual_id")
+
+# Checks before filtering
+d_f |> count(sex)                                          
+d_f |> filter(sex == 1) |> count(nest_uid) |> count(n)     # females per nest: expect all 1
+n_distinct(d_all$nest_uid) - n_distinct(filter(d_f, sex == 1)$nest_uid)  
+
+# Keep the female of each nest
+set.seed(1)
+d1 <- d_f |>
+  filter(sex == 1) |>
+  add_count(individual_id, name = "n_records") |>
+  mutate(r = runif(n())) |>
+  arrange(nest_uid, desc(n_records), r) |>
+  distinct(nest_uid, .keep_all = TRUE) |>      
+  # MAIN PREDICTOR: choose LowYear (fixed window per year) or LowNest (nest-specific)
+  mutate(Low = LowNest) |>
+  # split into between- and within-individual parts (after reducing to one row per nest)
+  group_by(individual_id) |>
+  mutate(n_years   = n_distinct(year),
+         Low_avg   = mean(Low),               
+         Low_cen   = Low - Low_avg,           
+         exp_n     = dense_rank(year),         
+         exp_avg   = mean(exp_n),              
+         exp_cen   = exp_n - exp_avg) |>       
+  ungroup() |>
+  mutate(individual_id = droplevels(factor(individual_id)),
+         year_f        = factor(year))
+
+# sample sizes for the report
+nrow(d1)                          # nests (= rows)
+n_distinct(d1$individual_id)      # females
+n_distinct(d1$year)               # years
+d1 |> distinct(individual_id, n_years) |> count(n_years)   # females with 1, 2, 3+ years
+mean(d1$laydate)                  # mean laying date (days since 1 April)
+```
+
+#  5. Trait 1: laying date (Gaussian)
+
+```{r}
+# ld0: null model, individual random intercept only
+#      -> unadjusted repeatability
+ld0 <- glmmTMB(laydate ~ 1 + (1 | individual_id), data = d1)
+
+# ld1: + year random effect (shared conditions of that spring)
+#      -> repeatability adjusted for year
+ld1 <- glmmTMB(laydate ~ 1 + (1 | individual_id) + (1 | year_f), data = d1)
+
+# ld2: + low tide (total effect, mixes within and between)
+ld2 <- glmmTMB(laydate ~ Low + (1 | individual_id) + (1 | year_f), data = d1)
+
+# ld3: low tide split in within (Low_cen) and between (Low_avg) individual
+ld3 <- glmmTMB(laydate ~ Low_cen + Low_avg + (1 | individual_id), data = d1)
+
+# ld4: direct test of within vs. between
+#      coefficient of Low_avg = between slope minus within slope
+ld4 <- glmmTMB(laydate ~ Low + Low_avg + (1 | individual_id), data = d1)
+
+# ld5: + breeding experience (age proxy), within and between
+ld5 <- glmmTMB(laydate ~ Low_cen + Low_avg + exp_cen + exp_avg +
+                 (1 | individual_id) + (1 | year_f), data = d1)
+
+# fixed and random effects
+lapply(list(ld0 = ld0, ld1 = ld1, ld2 = ld2, ld3 = ld3, ld4 = ld4, ld5 = ld5), summary)
+lapply(list(ld2 = ld2, ld3 = ld3, ld4 = ld4, ld5 = ld5), confint)
+
+# with vs. without covariates (same rows, same random structure)
+AIC(ld1, ld2, ld3, ld5)
+```
+
+# other trait: fledglings 
+
+```{r}
+# same model ladder as for laying date, with a Poisson family (count, log link)
+fl0 <- glmmTMB(number_fledged ~ 1 + (1 | individual_id),
+               family = poisson, data = d1)
+fl1 <- glmmTMB(number_fledged ~ 1 + (1 | individual_id) + (1 | year_f),
+               family = poisson, data = d1)
+fl2 <- glmmTMB(number_fledged ~ Low + (1 | individual_id) + (1 | year_f),
+               family = poisson, data = d1)
+fl3 <- glmmTMB(number_fledged ~ Low_cen + Low_avg + (1 | individual_id),
+               family = poisson, data = d1)
+fl4 <- glmmTMB(number_fledged ~ Low + Low_avg + (1 | individual_id),
+               family = poisson, data = d1)
+fl5 <- glmmTMB(number_fledged ~ Low_cen + Low_avg + exp_cen + exp_avg +
+                 (1 | individual_id) + (1 | year_f), family = poisson, data = d1)
+
+lapply(list(fl0 = fl0, fl1 = fl1, fl2 = fl2, fl3 = fl3, fl4 = fl4, fl5 = fl5), summary)
+lapply(list(fl2 = fl2, fl3 = fl3, fl4 = fl4, fl5 = fl5), confint)
+AIC(fl1, fl2, fl3, fl5)
+```
+
+
+# 7. Within vs. between: quantitative comparison
+
+```{r}
+# within slope, between slope and their difference with 95% CI
+wb_table <- function(m_wb, m_diff) {
+  ci_wb   <- confint(m_wb)
+  ci_diff <- confint(m_diff)
+  rownames(ci_wb)   <- sub("^cond\\.", "", rownames(ci_wb))
+  rownames(ci_diff) <- sub("^cond\\.", "", rownames(ci_diff))
+  out <- rbind(within_slope      = ci_wb["Low_cen", ],
+               between_slope     = ci_wb["Low_avg", ],
+               between_minus_within = ci_diff["Low_avg", ])
+  round(out, 3)
+}
+
+# laying date (days per higher low tide)
+wb_table(ld3, ld4)
+
+# fledglings (log scale; exp() gives the multiplicative effect )
+wb_table(fl3, fl4)
+
+```
+
+
+
+# 8. Repeatability: variance partitioning
+
+```{r}
+# Gaussian trait (laying date): R = V_group / (V_individual + V_year + V_residual)
+rep_gauss <- function(m) {
+  vc    <- VarCorr(m)$cond
+  v     <- sapply(vc, function(x) as.numeric(x[1, 1]))
+  v_res <- sigma(m)^2
+  tot   <- sum(v) + v_res
+  c(setNames(v / tot, names(v)), residual = v_res / tot)
+}
+
+# Poisson trait (fledglings): latent scale, distribution-specific variance log(1 + 1/lambda)
+rep_pois <- function(m) {
+  vc     <- VarCorr(m)$cond
+  v      <- sapply(vc, function(x) as.numeric(x[1, 1]))
+  lambda <- exp(mean(predict(m, re.form = NA, type = "link")) + 0.5 * sum(v))
+  v_dist <- log(1 + 1 / lambda)
+  tot    <- sum(v) + v_dist
+  c(setNames(v / tot, names(v)), distribution = v_dist / tot)
+}
+
+# variance components (raw) and proportions per model
+var_comp <- function(models, f) {
+  bind_rows(lapply(models, function(m) as.list(f(m))), .id = "model")
+}
+
+# laying date: unadjusted (ld0), adjusted for year (ld1),
+# adjusted for year and fixed effects (ld3, ld5)
+round_df <- function(x) mutate(x, across(where(is.numeric), \(z) round(z, 3)))
+round_df(var_comp(list(ld0 = ld0, ld1 = ld1, ld2 = ld2, ld3 = ld3, ld5 = ld5), rep_gauss))
+
+# fledglings
+round_df(var_comp(list(fl0 = fl0, fl1 = fl1, fl2 = fl2, fl3 = fl3, fl5 = fl5), rep_pois))
+
+# raw variance components: how much year variance does low tide explain?
+raw_var <- function(m) c(VarCorr(m)$cond |> sapply(\(x) as.numeric(x[1, 1])), residual = sigma(m)^2)
+var_comp(list(ld1 = ld1, ld3 = ld3), raw_var) |> round_df()
+```
+
+
+# first visualization 
+
+```{r}
+ggplot(d1, aes(x = LowNest, y = laydate)) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(method = "lm", se = FALSE, color = "blue") +
+  labs(x = "Mean Sea Level (cm)", y = "Laying Date (days since April 1)") +
+  theme_minimal()
+print(plot)
+
+ggplot(d1, aes(x = LowNest, y = number_fledged)) +
+  geom_point(alpha = 0.5) +
+  geom_smooth(method = "lm", se = FALSE, color = "blue") +
+  labs(x = "Mean Sea Level (cm)", y = "Number of Fledged Young") +
+  theme_minimal()
+print(plot)
+```
+
+# However, is this not due to tides changing throughout the year?? 
+# average low tide per calendar day over all years, plus a smoothed version
+```{r}
+clim_all <- tide_low |>
+  mutate(md = format(date, "%m-%d")) |>
+  filter(md != "02-29") |>
+  group_by(md) |>
+  summarise(clim_raw = mean(Sealevel_cm), .groups = "drop") |>
+  mutate(day = as.Date(paste0("2001-", md)),
+         doy = yday(day))
+clim_all$clim <- predict(loess(clim_raw ~ doy, data = clim_all, span = 0.2))
+```
+
+# calendar range covered by the 30-day windows (5% to 95% of nests)
+```{r}
+lay_range <- as.Date("2001-03-31") + quantile(d1$laydate, c(0.05, 0.95))
+#adjust the axes sizes
+mean_low_tide_seasonal_pattern <- ggplot(clim_all, aes(day, clim_raw)) +
+  geom_line(colour = "grey65") +
+  geom_line(aes(y = clim), linewidth = 1) +
+  annotate("rect", xmin = lay_range[1] - 30, xmax = lay_range[2] - 1,
+           ymin = -Inf, ymax = Inf, alpha = 0.15) +
+  scale_x_date(limits = as.Date(c("2001-02-01", "2001-07-15")), date_labels = "%d %b") +
+  labs(x = "Calendar day", y = "Mean low tide (cm), all years",
+       title = "Seasonal pattern of low tides", 
+       subtitle = "Shaded area represents the 5th to 95th percentiles of laying dates") +
+        coord_cartesian(ylim = c(-150, -100)) +
+  theme_minimal()
+
+ggsave("mean_low_tide_seasonal_pattern.png", width = 8, height = 5, dpi = 300)
+```
+
+# extra plots for in the report 
+# plots laying date 
+# Calculate individual means for laying date and Low
+```{r}
+# Individual means and within-individual deviations
+d1_ld <- d1 |>
+  group_by(individual_id) |>
+  mutate(mean_laydate = mean(laydate, na.rm = TRUE),
+         mean_Low     = mean(Low, na.rm = TRUE),
+         laydate_cen  = laydate - mean_laydate,   # within-individual deviation in laying date
+         Low_cen      = Low - mean_Low) |>        # within-individual deviation in low tide
+  ungroup()
+
+# One row per individual (for the between-individual plot), built from d1_ld
+d1_individual <- d1_ld |>
+  distinct(individual_id, mean_laydate, mean_Low)
+
+
+# Population-Level Effect Plot
+# Population effect: LowNest vs. laydate
+p_population <- ggplot(d1_ld, aes(x = Low, y = laydate)) +
+  geom_point(alpha = 0.5, color = "gray") +
+  geom_smooth(method = "lm", se = FALSE, color = "blue", linewidth = 1) +
+  labs(
+    x = "Mean Low Tide",
+    y = "Laying Date",
+    title = "Population-Level Effect",
+    subtitle = "β = 0.952"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.title = element_text(size = 13),
+    axis.text = element_text(size = 11),
+    plot.title = element_text(size = 15, face = "bold")
+  )
+
+# Within-Individual Effect Plot
+# Within-individual effect: Low_cen vs. laydate_cen
+p_within <- ggplot(d1_ld, aes(x = Low_cen, y = laydate_cen)) +
+  geom_point(alpha = 0.5, color = "gray") +
+  geom_smooth(method = "lm", se = FALSE, color = "red", linewidth = 1) +
+  labs(
+    x = "Within-Individual Deviation in Low Tide",
+    y = "Within-Individual Deviation in Laying Date",
+    title = "Within-Individual Effect",
+    subtitle = "β = 0.517"
+  ) + theme_minimal() +
+  theme(
+    axis.title = element_text(size = 13),
+    axis.text = element_text(size = 11),
+    plot.title = element_text(size = 15, face = "bold")
+  )
+
+# Between-Individual Effect Plot
+# Between-individual effect: Low_avg vs. mean_laydate
+p_between <- ggplot(d1_individual, aes(x = mean_Low, y = mean_laydate)) +
+  geom_point(alpha = 0.5, color = "gray") +
+  geom_smooth(method = "lm", se = FALSE, color = "green", linewidth = 1) +
+  labs(
+    x = "Between-Individual Mean Low Tide",
+    y = "Mean Laying Date",
+    title = "Between-Individual Effect",
+    subtitle = "β = 0.732"
+  ) +  theme_minimal() +
+  theme(
+    axis.title = element_text(size = 13),
+    axis.text = element_text(size = 11),
+    plot.title = element_text(size = 15, face = "bold")
+  )
+
+
+# Combine Plots
+
+library(patchwork)
+
+combined_plot <- (p_population + p_within + p_between) +
+  plot_layout(ncol = 3) +
+  plot_annotation(
+    title = "Effects of Low Tide Levels on Laying Date in Eurasian Oystercatchers",
+    theme = theme(
+      plot.title = element_text(
+        size = 20,
+        hjust = 0.5
+      )
+    )
+  )
+
+print(combined_plot)
+ggsave("combined_plot.png", plot = combined_plot, width = 12, height = 6, dpi = 300)
+```
+
+# Repeat for fledgling data 
+# Calculate individual means for fledglings and Low
+```{r}
+# Calculate individual means for fledglings
+# Individual means and within-individual deviations, no join needed
+d1_fl <- d1 |>
+  group_by(individual_id) |>
+  mutate(mean_fledglings = mean(number_fledged, na.rm = TRUE),
+         mean_Low        = mean(Low, na.rm = TRUE),
+         fledglings_cen  = number_fledged - mean_fledglings,   # within-individual deviation in fledglings
+         Low_cen         = Low - mean_Low) |>                  # within-individual deviation in Low
+  ungroup()
+
+# One row per individual (for the between-individual plot)
+d1_individual_fl <- d1_fl |>
+  distinct(individual_id, mean_fledglings, mean_Low)
+
+
+# Population effect: Low vs. number_fledged
+p_population_fl <- ggplot(d1_fl, aes(x = Low, y = number_fledged)) +
+  geom_point(alpha = 0.5, color = "gray") +
+  geom_smooth(method = "glm", method.args = list(family = "poisson"), se = FALSE, color = "blue", linewidth = 1) +
+  labs(
+    x = "Mean Low Tide (cm)",
+    y = "Number of Fledglings",
+    title = "Population-Level Effect",
+    subtitle = "β = - 0.043"
+  ) + theme_minimal() +
+  theme(
+    axis.title = element_text(size = 13),
+    axis.text = element_text(size = 11),
+    plot.title = element_text(size = 15, face = "bold")
+  )
+
+# Within-individual effect: Low_cen vs. fledglings_cen
+p_within_fl <- ggplot(d1_fl, aes(x = Low_cen, y = fledglings_cen)) +
+  geom_point(alpha = 0.5, color = "gray") +
+  geom_smooth(method = "lm", se = FALSE, color = "red", linewidth = 1) +
+  labs(
+    x = "Within-Individual Deviation in Low Tide (cm)",
+    y = "Within-Individual Deviation in Fledglings",
+    title = "Within-Individual Effect",
+    subtitle = "β = - 0.032"
+  ) + theme_minimal() +
+  theme(
+    axis.title = element_text(size = 13),
+    axis.text = element_text(size = 11),
+    plot.title = element_text(size = 15, face = "bold")
+  )
+
+# Between-individual effect: mean_Low vs. mean_fledglings
+p_between_fl <- ggplot(d1_individual_fl, aes(x = mean_Low, y = mean_fledglings)) +
+  geom_point(alpha = 0.5, color = "gray") +
+  geom_smooth(method = "glm", method.args = list(family = "poisson"), se = FALSE, color = "green", linewidth = 1) +
+  labs(
+    x = "Between-Individual Mean Low Tide (cm)",
+    y = "Mean Number of Fledglings",
+    title = "Between-Individual Effect",
+    subtitle = "β = - 0.108"
+  ) + theme_minimal() +
+  theme(
+    axis.title = element_text(size = 13),
+    axis.text = element_text(size = 11),
+    plot.title = element_text(size = 15, face = "bold")
+  )
+
+# Combine all three plots into one figure
+combined_plot_fl <- (p_population_fl + p_within_fl + p_between_fl) +
+  plot_layout(ncol = 3) +
+  plot_annotation(
+    title = "Effects of Low Tide Levels on Fledglings in Eurasian Oystercatchers",
+    theme = theme(
+      plot.title = element_text(
+        size = 20,
+        hjust = 0.5
+      )
+    )
+  ) 
+
+# Display the combined plot
+print(combined_plot_fl)
+ggsave("combined_plot_fl.png", plot = combined_plot_fl, width = 12, height = 6, dpi = 300)
+```
